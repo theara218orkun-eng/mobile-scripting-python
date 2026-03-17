@@ -145,6 +145,11 @@ def _parse_rows(rows: List, columns: List) -> List[Dict]:
         idx_timestamp = columns.index("message_timestamp_ms")
         idx_local_only = columns.index("is_local_only_message")
         idx_payload = columns.index("message_payload")
+        
+        # Check for attachment columns if they exist
+        idx_has_attachments = columns.index("has_attachments") if "has_attachments" in columns else -1
+        idx_attachments = columns.index("attachments") if "attachments" in columns else -1
+        
     except ValueError:
         return []
     for row in rows:
@@ -154,6 +159,19 @@ def _parse_rows(rows: List, columns: List) -> List[Dict]:
         payload_blob = row[idx_payload]
         direction = "OUTGOING" if is_local_only == 1 else "INCOMING"
         content = _extract_text_from_blob(payload_blob)
+        
+        has_attachment = False
+        if idx_has_attachments != -1:
+            has_attachment = bool(row[idx_has_attachments])
+        elif idx_attachments != -1:
+            has_attachment = bool(row[idx_attachments])
+        
+        # Heuristic: if content contains certain patterns, it might be an image
+        is_image = has_attachment
+        if not is_image and content:
+            if "[Binary Data]" in content or "image/" in content.lower() or "photo" in content.lower():
+                 is_image = True
+
         date_str = ""
         try:
             ts = int(timestamp_ms) / 1000.0
@@ -169,6 +187,8 @@ def _parse_rows(rows: List, columns: List) -> List[Dict]:
             pass
         messages.append({
             "type": direction,
+            "message_type": "image" if is_image else "text",
+            "has_attachment": has_attachment or is_image,
             "user_info": {"uuid": str(thread_id), "username": "", "phone": ""},
             "time": date_str,
             "content": content,
@@ -309,6 +329,8 @@ def _enqueue_message(device_id: Optional[str], msg: Dict, queue: Queue) -> None:
     payload_obj = {
         "type": msg.get("type", "INCOMING"),
         "is_group": False,
+        "message_type": msg.get("message_type", "text"),
+        "has_attachment": msg.get("has_attachment", False),
         "chat": {"uuid": thread_id, "name": "", "type": "chat"},
         "user_info": {"uuid": thread_id, "username": "", "phone": ""},
         "content": encoded,

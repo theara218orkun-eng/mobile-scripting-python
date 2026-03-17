@@ -154,6 +154,15 @@ class MessengerService(IMService):
         """group_name = thread_id (user_id) for Messenger."""
         self.send_messages(device_ip, group_name, [message], d=d)
 
+    def navigate_to_chat(self, device_id: str, thread_id: str, d=None):
+        """Open Messenger chat via Deep Link and dismiss accept popup."""
+        if not _open_messenger_chat(device_id, thread_id):
+            return False
+        if d is None:
+            d = u2.connect(device_id)
+        _dismiss_accept_popup(d)
+        return True
+
     def send_messages(self, device_ip: str, group_name: str, messages: list[str], d=None):
         """
         Send messages to Messenger thread.
@@ -161,10 +170,10 @@ class MessengerService(IMService):
         """
         thread_id = group_name
         logger.info(f"[{device_ip}] [MessengerService] Sending to thread {thread_id}")
-        if not _open_messenger_chat(device_ip, thread_id):
-            raise RuntimeError("Failed to open Messenger chat")
         if d is None:
             d = self.connect_device(device_ip)
+        if not self.navigate_to_chat(device_ip, thread_id, d):
+            raise RuntimeError("Failed to open Messenger chat")
         time.sleep(1)
         for msg in messages:
             if not _send_text_u2(d, msg):
@@ -177,6 +186,116 @@ class MessengerService(IMService):
     def send_messages_to_groups(self, device_ip: str, group_names: list[str], messages: list[str]):
         for name in group_names:
             self.send_messages(device_ip, name, messages)
+
+    def send_image(self, device_ip: str, group_name: str, image_path: str, d=None):
+        """
+        Sends an image to a Messenger thread via UI automation.
+        group_name = thread_id (user_id for Messenger).
+        image_path: Path to image file (server path or device path if pushed via ADB).
+        """
+        thread_id = group_name
+        logger.info(f"[{device_ip}] [MessengerService] Sending image to thread {thread_id}: {image_path}")
+        
+        if d is None:
+            d = self.connect_device(device_ip)
+        
+        if not self.navigate_to_chat(device_ip, thread_id, d):
+            logger.error(f"[{device_ip}] Failed to open Messenger chat for image")
+            return
+        
+        time.sleep(1)
+        
+        if self._send_image_u2(d, image_path):
+            record_sent(device_ip, thread_id, f"[image:{image_path}]")
+            logger.info(f"[{device_ip}] [MessengerService] Image sent to {thread_id}")
+        else:
+            logger.error(f"[{device_ip}] Failed to send image to {thread_id}")
+        
+        d.app_start("jp.naver.line.android", stop=False)  # Switch to LINE after send
+
+    def _send_image_u2(self, d, image_path: str) -> bool:
+        """Attach and send an image in an open Messenger chat using uiautomator2."""
+        try:
+            # 1. Click attachment button (plus icon or gallery icon)
+            attach_btn = d(resourceId="com.facebook.orca:id/attachment_button")
+            if not attach_btn.exists:
+                attach_btn = d(description="Add attachment")
+            if not attach_btn.exists:
+                attach_btn = d(descriptionContains="Add")
+            
+            if not attach_btn.wait(timeout=5):
+                logger.warning("[MessengerService] Attachment button not found")
+                return False
+            
+            attach_btn.click()
+            time.sleep(1)
+            
+            # 2. Look for Gallery/Photo option
+            gallery_opts = [
+                {"text": "Gallery"},
+                {"text": "Photos"},
+                {"text": "Photo"},
+                {"text": "Camera Roll"},
+                {"description": "Gallery"},
+                {"description": "Photos"},
+            ]
+            
+            gallery_btn = None
+            for opt in gallery_opts:
+                if d(**opt).exists:
+                    gallery_btn = d(**opt)
+                    break
+            
+            if gallery_btn:
+                gallery_btn.click()
+            else:
+                # Try resource ID
+                gallery_btn = d(resourceId="com.facebook.orca:id/gallery_button")
+                if gallery_btn.exists:
+                    gallery_btn.click()
+                else:
+                    logger.warning("[MessengerService] Gallery option not found")
+                    d.press("back")
+                    return False
+            
+            time.sleep(2)
+            
+            # 3. Select first image (most recent)
+            first_image = d(className="android.widget.ImageView")
+            if first_image.exists:
+                first_image.click()
+            else:
+                first_image = d(resourceId="com.facebook.orca:id/image_view")
+                if first_image.exists:
+                    first_image.click()
+                else:
+                    logger.warning("[MessengerService] No image thumbnails found")
+                    d.press("back")
+                    d.press("back")
+                    return False
+            
+            time.sleep(1)
+            
+            # 4. Confirm selection and send
+            # Look for send button
+            send_btn = d(resourceId="com.facebook.orca:id/send_button")
+            if send_btn.exists:
+                send_btn.click()
+                time.sleep(1)
+            else:
+                send_btn = d(description="Send")
+                if send_btn.exists:
+                    send_btn.click()
+                    time.sleep(1)
+                else:
+                    # Some versions auto-send
+                    time.sleep(1)
+            
+            return True
+            
+        except Exception as e:
+            logger.error(f"[MessengerService] Error in _send_image_u2: {e}")
+            return False
 
     def create_group(self, device_ip: str, group_name: str, accounts: list[str]):
         pass

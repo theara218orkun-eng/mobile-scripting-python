@@ -68,6 +68,48 @@ class TelegramService:
             logger.error(f"[TelegramService] Error sending message: {e}")
             return False
 
+    def send_image(self, entity: str, image_path: str, caption: str = "") -> bool:
+        """
+        Sends an image to a user, group, or channel via MTProto.
+        
+        Args:
+            entity: User/group/channel ID or username
+            image_path: Path to image file (must be accessible from server)
+            caption: Optional caption for the image
+            
+        Returns:
+            True if sent successfully, False otherwise
+        """
+        if not self.client or not self._loop:
+            logger.error("[TelegramService] Client not initialized.")
+            return False
+        
+        # Resolve entity
+        target_entity = entity
+        if isinstance(target_entity, str):
+            if target_entity.isdigit() or (target_entity.startswith("-") and target_entity[1:].isdigit()):
+                target_entity = int(target_entity)
+        
+        try:
+            logger.info(f"[TelegramService] Sending image to {entity}: {image_path}")
+            
+            # Use Telethon's send_file for images
+            future = asyncio.run_coroutine_threadsafe(
+                self.client.send_file(target_entity, image_path, caption=caption),
+                self._loop
+            )
+            future.result(timeout=30)
+            
+            logger.info(f"[TelegramService] Image sent successfully to {entity}")
+            return True
+            
+        except FileNotFoundError:
+            logger.error(f"[TelegramService] Image file not found: {image_path}")
+            return False
+        except Exception as e:
+            logger.error(f"[TelegramService] Error sending image: {e}")
+            return False
+
 # Global instance for replying
 telegram_service = TelegramService()
 
@@ -96,7 +138,9 @@ async def _format_message_event(event: events.NewMessage.Event) -> Optional[Dict
             sender_uuid = chat_uuid
 
         content = event.raw_text or ""
-        
+        is_image = event.photo is not None
+        has_attachment = event.media is not None
+
         # Base64 encode content for consistency with other monitors
         try:
             encoded_content = base64.b64encode(content.encode("utf-8")).decode("ascii")
@@ -108,6 +152,8 @@ async def _format_message_event(event: events.NewMessage.Event) -> Optional[Dict
         payload_obj = {
             "type": "INCOMING",
             "is_group": is_group,
+            "message_type": "image" if is_image else "text",
+            "has_attachment": has_attachment,
             "chat": {
                 "uuid": chat_uuid,
                 "name": chat_name,

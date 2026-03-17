@@ -39,12 +39,16 @@ def _pull_db(device_id: Optional[str], db_name: str, package: str = "com.whatsap
     """Pull db to temp file. Requires root."""
     remote = f"{_db_base(package)}/{db_name}"
     tmp_remote = f"/sdcard/wa_monitor_{db_name}"
-    ok, _ = _run_adb(device_id, "shell", "su", "-c", f"cp \"{remote}\" {tmp_remote} 2>/dev/null")
+    ok, out = _run_adb(device_id, "shell", "su", "-c", f"cp \"{remote}\" {tmp_remote} 2>/dev/null")
     if not ok:
-        return None
+        # Try without su (for rooted devices with adb root enabled)
+        ok, out = _run_adb(device_id, "shell", "cp", remote, tmp_remote)
+        if not ok:
+            logger.debug(f"[{device_id}] [WaMonitor] DB copy failed (need root): {out[:100]}")
+            return None
     fd, local = tempfile.mkstemp(suffix=f"_{db_name}")
     os.close(fd)
-    ok, _ = _run_adb(device_id, "pull", tmp_remote, local)
+    ok, out = _run_adb(device_id, "pull", tmp_remote, local)
     _run_adb(device_id, "shell", "rm", "-f", tmp_remote)
     if ok:
         return local
@@ -82,14 +86,30 @@ def _poll_once(
             """
             SELECT m._id, m.text_data, m.from_me, m.timestamp, m.chat_row_id, m.sender_jid_row_id, m.message_type
             FROM message m
-            WHERE m.text_data IS NOT NULL AND m.text_data != ''
-              AND (m.message_type IS NULL OR m.message_type = 0)
+            WHERE m.timestamp > ?
             ORDER BY m.timestamp DESC LIMIT 500
-            """
+            """,
+            (int((datetime.now().timestamp() * 1000) - 60000),)  # Last 60 seconds
         )
         rows = cur.fetchall()
+        
+        # Debug: Log table schema on first run
+        if not initialized[0]:
+            try:
+                cur_schema = conn.execute("PRAGMA table_info(message)")
+                columns = [col[1] for col in cur_schema.fetchall()]
+                logger.info(f"[{device_id}] [WaMonitor] Message table columns: {columns}")
+            except Exception as e:
+                logger.warning(f"[{device_id}] [WaMonitor] Could not get schema: {e}")
+        
         for row in rows:
-            msg_id, text_data, from_me, timestamp, chat_row_id, sender_jid_row_id, msg_type = row
+            msg_id, text_data, from_me, timestamp, chat_row_id, sender_jid_row_id, msg_type = (
+                row[0], row[1], row[2], row[3], row[4], row[5], row[6]
+            )
+            
+            # Debug: Log all messages
+            logger.debug(f"[{device_id}] [WaMonitor] Message: id={msg_id}, type={msg_type}, text={text_data[:30] if text_data else '(empty)'}")
+            
             if from_me == 1:
                 continue
             key = (msg_id, timestamp or 0)
@@ -98,6 +118,29 @@ def _poll_once(
             seen.add(key)
             if not initialized[0]:
                 continue
+            
+            # Detect image messages: type 1 = image, 2 = video, 3 = audio, 5 = document/location
+            is_image = False
+            media_type_name = "text"
+            if msg_type is not None:
+                msg_type_int = int(msg_type)
+                if msg_type_int == 1:
+                    is_image = True
+                    media_type_name = "image"
+                    logger.info(f"[{device_id}] [WaMonitor] IMAGE DETECTED: msg_type=1 (image)")
+                elif msg_type_int == 2:
+                    is_image = True
+                    media_type_name = "video"
+                    logger.info(f"[{device_id}] [WaMonitor] VIDEO DETECTED: msg_type=2")
+                elif msg_type_int == 3:
+                    is_image = True
+                    media_type_name = "audio"
+                    logger.info(f"[{device_id}] [WaMonitor] AUDIO DETECTED: msg_type=3")
+                elif msg_type_int == 5:
+                    is_image = True
+                    media_type_name = "document"
+                    logger.info(f"[{device_id}] [WaMonitor] DOCUMENT DETECTED: msg_type=5")
+            
             try:
                 chat_jid = ""
                 sender_jid = ""
@@ -151,6 +194,8 @@ def _poll_once(
                 payload_obj = {
                     "type": "INCOMING",
                     "is_group": is_group,
+                    "message_type": media_type_name,
+                    "has_attachment": is_image,
                     "chat": {"uuid": chat_jid, "name": chat_name, "type": "group" if is_group else "chat"},
                     "user_info": {"uuid": sender_jid, "username": sender_name, "phone": phone},
                     "content": encoded,

@@ -2,7 +2,7 @@ import os
 import threading
 import time
 import traceback
-from typing import Dict, Any, Callable
+from typing import Dict, Any, Callable, Optional
 
 from aid_utils import safe_print, logger
 from infrastructure.queue import SQLiteQueue
@@ -13,7 +13,7 @@ class DeviceProcessor:
     Manages task execution for a specific device, ensuring sequential processing
     and exclusive access via persistent queue and file locks.
     """
-    
+
     def __init__(self, device_id: str):
         self.device_id = str(device_id).strip()
         self.queue = SQLiteQueue()
@@ -24,6 +24,7 @@ class DeviceProcessor:
         self.is_running = True
         self.handlers: Dict[str, Callable[[Dict[str, Any]], None]] = {}
         self.worker_thread = threading.Thread(target=self._worker_loop, daemon=True, name=f"Processor-{self.device_id}")
+        self.worker: Optional[Any] = None  # Reference to DeviceWorker for status checks
 
     def start(self):
         """Starts the processor worker loop if not already running."""
@@ -42,6 +43,36 @@ class DeviceProcessor:
         if payload is None:
             payload = {}
         return self.queue.put(self.device_id, task_type, payload)
+
+    def set_worker(self, worker: Any):
+        """Set reference to DeviceWorker for status checks."""
+        self.worker = worker
+
+    def _wait_for_script_ready(self, task_type: str, max_wait: int = 30) -> bool:
+        """Wait for Frida script to be ready before executing WhatsApp tasks."""
+        if not task_type.startswith("REPLY_WHATSAPP"):
+            return True
+        
+        if not self.worker:
+            logger.warning(f"[{self.device_id}] No worker reference, skipping wait")
+            return True
+        
+        waited = 0
+        while waited < max_wait:
+            try:
+                if hasattr(self.worker, 'is_ready') and self.worker.is_ready:
+                    logger.info(f"[{self.device_id}] Script ready after {waited}s")
+                    return True
+            except Exception as e:
+                logger.debug(f"[{self.device_id}] Worker status check error: {e}")
+            
+            time.sleep(1)
+            waited += 1
+            if waited % 5 == 0:
+                logger.info(f"[{self.device_id}] Waiting for script ready... ({waited}s/{max_wait}s)")
+        
+        logger.error(f"[{self.device_id}] Timeout waiting for script ready after {max_wait}s")
+        return False
 
     def _worker_loop(self):
         safe_print(f"[{self.device_id}] [Processor] Started with persistent queue.")
@@ -62,6 +93,13 @@ class DeviceProcessor:
                 lock = FileLock(self.lock_file)
                 if lock.acquire(timeout=5.0):
                     try:
+                        # Wait for script ready for WhatsApp tasks
+                        if not self._wait_for_script_ready(task_type, max_wait=30):
+                            logger.warning(f"[{self.device_id}] Task {task_id} deferred: script not ready")
+                            self.queue.reset_to_pending(task_id)
+                            time.sleep(2.0)
+                            continue
+                        
                         self._process_task(task_type, payload)
                         self.queue.mark_done(task_id)
                         safe_print(f"[{self.device_id}] [Processor] Task {task_id} completed.")

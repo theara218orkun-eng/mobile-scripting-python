@@ -56,6 +56,14 @@ except ImportError:
     def save_incoming_contact(*args, **kwargs):
         pass  # 无联系人持久化
 
+try:
+    from utils.media_downloader import download_image, download_from_local, is_supported_image_url, is_supported_image_mime
+except ImportError:
+    download_image = None
+    download_from_local = None
+    is_supported_image_url = None
+    is_supported_image_mime = None
+
 class AppConfig(BaseModel):
     app_name: str = Field(default_factory=lambda: os.getenv("APP_NAME", "Line IMSPW"), description="IMSPW Application")
     version: str = Field(default_factory=lambda: os.getenv("APP_VERSION", "0.1.0"), description="Version of the application")
@@ -105,25 +113,34 @@ def message_processor(msg_queue: queue.Queue, processor_client: ProcessorClient)
     """
     Processes incoming messages: send to processor, if response has 'message' send back to user.
     Uses processor queue (add_task) - lock ensures one reply at a time, queue handles ordering.
+    Auto-downloads and echoes images when MEDIA_AUTO_ECHO_ENABLED=1.
     """
     logger.info("[*] Message Processor Started")
     
+    # Media auto-echo config
+    media_auto_echo = os.getenv("MEDIA_AUTO_ECHO_ENABLED", "0").lower() in ("1", "true", "yes")
+    media_push_to_device = os.getenv("MEDIA_PUSH_TO_DEVICE", "0").lower() in ("1", "true", "yes")
+
     while True:
         try:
             item = msg_queue.get()
             if item is None:
                 break
-            
+
             payload = item.get("payload", {})
             device_id = item.get("device_id")
             package = item.get("package")
-             
+
             if payload.get("type") == "INCOMING":
                 user_info = payload.get("user_info", {})
                 chat = payload.get("chat", {})
                 content = payload.get("content", "")
                 username = user_info.get("username", "") or user_info.get("phone", "")
                 is_group = payload.get("is_group", False)
+                message_type = payload.get("message_type", "text")
+                has_attachment = payload.get("has_attachment", False)
+                media_url = payload.get("media_url")  # URL or local path to media
+                
                 try:
                     display_content = base64.b64decode(content).decode("utf-8") if content else "(empty)"
                 except Exception:
@@ -149,48 +166,194 @@ def message_processor(msg_queue: queue.Queue, processor_client: ProcessorClient)
                 except Exception as e:
                     logger.debug(f"[contact_core] save skipped: {e}")
 
-                print(f"[INCOMING] {package} | {username}: {display_content[:80]}{'...' if len(display_content) > 80 else ''}")
+                # Check if this is an image message
+                is_image = (message_type == "image") or has_attachment or (media_url and is_supported_image_url and is_supported_image_url(media_url))
                 
-                payload["platform"] = get_platform_name(package)
-                payload["service"] = os.getenv("service_name")
-                payload["device_id"] = device_id
-
-                # Send to processor
-                resp = processor_client.send_message(payload)
-                
-                if resp and resp.get("message"):
-                    reply_msg = resp["message"]
-                    proc = get_device_processor(device_id)
-                    proc.start()
+                if is_image:
+                    print(f"[INCOMING IMAGE] {package} | {username} | Chat: {chat.get('name', chat_id)}")
                     
-                    if package == "com.whatsapp":
-                        if is_group:
-                            group_name = chat.get("name") or username
-                            proc.add_task("REPLY_WHATSAPP_GROUP", {"group_name": group_name, "message": reply_msg})
+                    # Auto-download and echo if enabled
+                    if media_auto_echo and download_image and media_url:
+                        logger.info(f"[{device_id}] [Media] Auto-downloading image from: {media_url[:80]}...")
+                        
+                        # Download image
+                        if media_url.startswith(("http://", "https://")):
+                            file_path, error = download_image(media_url)
                         else:
-                            phone = user_info.get("phone", "")
-                            proc.add_task("REPLY_WHATSAPP", {"phone": phone, "message": reply_msg})
-                        logger.info(f"[{device_id}] [Reply queued] WhatsApp: {reply_msg[:50]}...")
-                    elif package == "jp.naver.line.android":
-                        group_name = chat.get("name") or username or chat.get("uuid", "")
-                        chat_id = chat.get("uuid", "")
-                        proc.add_task("REPLY_LINE", {"group_name": group_name, "chat_id": chat_id, "message": reply_msg})
-                        logger.info(f"[{device_id}] [Reply queued] LINE: {reply_msg[:50]}...")
-                    elif package == "com.facebook.orca":
-                        thread_id = chat.get("uuid") or user_info.get("uuid", "")
-                        proc.add_task("REPLY_MESSENGER", {"group_name": thread_id, "message": reply_msg})
-                        logger.info(f"[{device_id}] [Reply queued] Messenger: {reply_msg[:50]}...")
-                    elif package == "org.telegram.messenger":
-                        chat_uuid = chat.get("uuid") or user_info.get("uuid", "")
-                        proc.add_task("REPLY_TELEGRAM", {"entity": chat_uuid, "message": reply_msg})
-                        logger.info(f"[{device_id}] [Reply queued] Telegram: {reply_msg[:50]}...")
-                    else:
-                        logger.warning(f"Unknown package {package} for reply")
+                            file_path, error = download_from_local(media_url)
+                        
+                        if file_path:
+                            logger.info(f"[{device_id}] [Media] Downloaded to: {file_path}")
+                            
+                            # Push to device if configured
+                            device_file_path = None
+                            if media_push_to_device and device_id:
+                                try:
+                                    device_file_path = _push_file_to_device(device_id, file_path)
+                                    logger.info(f"[{device_id}] [Media] Pushed to device: {device_file_path}")
+                                except Exception as e:
+                                    logger.error(f"[{device_id}] [Media] Push failed: {e}")
+                            
+                            # Queue image reply task
+                            proc = get_device_processor(device_id)
+                            proc.start()
+                            
+                            task_payload = {
+                                "chat_id": chat_id,
+                                "group_name": chat.get("name") or username or chat_id,
+                                "is_group": is_group,
+                                "file_path": file_path,
+                                "device_file_path": device_file_path,
+                                "user_info": user_info,
+                            }
+                            
+                            if package == "jp.naver.line.android":
+                                proc.add_task("REPLY_LINE_IMAGE", task_payload)
+                                logger.info(f"[{device_id}] [Reply queued] LINE IMAGE: {file_path}")
+                            elif package == "com.whatsapp":
+                                if is_group:
+                                    task_payload["group_name"] = chat.get("name") or username
+                                else:
+                                    task_payload["phone"] = user_info.get("phone", "")
+                                proc.add_task("REPLY_WHATSAPP_IMAGE", task_payload)
+                                logger.info(f"[{device_id}] [Reply queued] WhatsApp IMAGE: {file_path}")
+                            elif package == "com.facebook.orca":
+                                task_payload["thread_id"] = chat.get("uuid") or user_info.get("uuid", "")
+                                proc.add_task("REPLY_MESSENGER_IMAGE", task_payload)
+                                logger.info(f"[{device_id}] [Reply queued] Messenger IMAGE: {file_path}")
+                            elif package == "org.telegram.messenger":
+                                task_payload["entity"] = chat.get("uuid") or user_info.get("uuid", "")
+                                proc.add_task("REPLY_TELEGRAM_IMAGE", task_payload)
+                                logger.info(f"[{device_id}] [Reply queued] Telegram IMAGE: {file_path}")
+                            else:
+                                logger.warning(f"Unknown package {package} for image reply")
+                        else:
+                            logger.error(f"[{device_id}] [Media] Download failed: {error}")
+                    elif media_auto_echo and not media_url:
+                        logger.warning(f"[{device_id}] [Media] Image message but no media_url provided")
+                    
+                    # Still send payload to processor for potential text reply
+                    payload["platform"] = get_platform_name(package)
+                    payload["service"] = os.getenv("service_name")
+                    payload["device_id"] = device_id
+
+                    # Send to processor
+                    resp = processor_client.send_message(payload)
+
+                    if resp and resp.get("message"):
+                        reply_msg = resp["message"]
+                        proc = get_device_processor(device_id)
+                        proc.start()
+
+                        if package == "com.whatsapp":
+                            if is_group:
+                                group_name = chat.get("name") or username
+                                proc.add_task("REPLY_WHATSAPP_GROUP", {"group_name": group_name, "message": reply_msg})
+                            else:
+                                phone = user_info.get("phone", "")
+                                proc.add_task("REPLY_WHATSAPP", {"phone": phone, "message": reply_msg})
+                            logger.info(f"[{device_id}] [Reply queued] WhatsApp: {reply_msg[:50]}...")
+                        elif package == "jp.naver.line.android":
+                            group_name = chat.get("name") or username or chat.get("uuid", "")
+                            chat_id = chat.get("uuid", "")
+                            proc.add_task("REPLY_LINE", {"group_name": group_name, "chat_id": chat_id, "message": reply_msg})
+                            logger.info(f"[{device_id}] [Reply queued] LINE: {reply_msg[:50]}...")
+                        elif package == "com.facebook.orca":
+                            thread_id = chat.get("uuid") or user_info.get("uuid", "")
+                            proc.add_task("REPLY_MESSENGER", {"group_name": thread_id, "message": reply_msg})
+                            logger.info(f"[{device_id}] [Reply queued] Messenger: {reply_msg[:50]}...")
+                        elif package == "org.telegram.messenger":
+                            chat_uuid = chat.get("uuid") or user_info.get("uuid", "")
+                            proc.add_task("REPLY_TELEGRAM", {"entity": chat_uuid, "message": reply_msg})
+                            logger.info(f"[{device_id}] [Reply queued] Telegram: {reply_msg[:50]}...")
+                        else:
+                            logger.warning(f"Unknown package {package} for reply")
+                else:
+                    # Regular text message
+                    print(f"[INCOMING] {package} | {username}: {display_content[:80]}{'...' if len(display_content) > 80 else ''}")
+
+                    payload["platform"] = get_platform_name(package)
+                    payload["service"] = os.getenv("service_name")
+                    payload["device_id"] = device_id
+
+                    # Send to processor
+                    resp = processor_client.send_message(payload)
+
+                    if resp and resp.get("message"):
+                        reply_msg = resp["message"]
+                        proc = get_device_processor(device_id)
+                        proc.start()
+
+                        if package == "com.whatsapp":
+                            if is_group:
+                                group_name = chat.get("name") or username
+                                proc.add_task("REPLY_WHATSAPP_GROUP", {"group_name": group_name, "message": reply_msg})
+                            else:
+                                phone = user_info.get("phone", "")
+                                proc.add_task("REPLY_WHATSAPP", {"phone": phone, "message": reply_msg})
+                            logger.info(f"[{device_id}] [Reply queued] WhatsApp: {reply_msg[:50]}...")
+                        elif package == "jp.naver.line.android":
+                            group_name = chat.get("name") or username or chat.get("uuid", "")
+                            chat_id = chat.get("uuid", "")
+                            proc.add_task("REPLY_LINE", {"group_name": group_name, "chat_id": chat_id, "message": reply_msg})
+                            logger.info(f"[{device_id}] [Reply queued] LINE: {reply_msg[:50]}...")
+                        elif package == "com.facebook.orca":
+                            thread_id = chat.get("uuid") or user_info.get("uuid", "")
+                            proc.add_task("REPLY_MESSENGER", {"group_name": thread_id, "message": reply_msg})
+                            logger.info(f"[{device_id}] [Reply queued] Messenger: {reply_msg[:50]}...")
+                        elif package == "org.telegram.messenger":
+                            chat_uuid = chat.get("uuid") or user_info.get("uuid", "")
+                            proc.add_task("REPLY_TELEGRAM", {"entity": chat_uuid, "message": reply_msg})
+                            logger.info(f"[{device_id}] [Reply queued] Telegram: {reply_msg[:50]}...")
+                        else:
+                            logger.warning(f"Unknown package {package} for reply")
 
         except Exception as e:
             logger.error(f"Error in message processor: {e}")
         finally:
             msg_queue.task_done()
+
+
+def _push_file_to_device(device_id: str, local_file_path: str) -> str:
+    """
+    Push a file from server to Android device via ADB.
+    
+    Args:
+        device_id: ADB device serial
+        local_file_path: Path to local file
+        
+    Returns:
+        Device file path where file was pushed
+    """
+    import subprocess
+    
+    device_path = os.getenv("MEDIA_DEVICE_PATH", "/sdcard/Download/media_cache")
+    filename = os.path.basename(local_file_path)
+    device_file_path = os.path.join(device_path, filename)
+    
+    # Ensure device directory exists
+    cmd_mkdir = ["adb"]
+    if device_id and device_id not in ("any", "default"):
+        cmd_mkdir.extend(["-s", device_id])
+    cmd_mkdir.extend(["shell", "mkdir", "-p", device_path])
+    
+    try:
+        subprocess.run(cmd_mkdir, capture_output=True, timeout=10)
+    except Exception:
+        pass  # Directory may already exist
+    
+    # Push file
+    cmd_push = ["adb"]
+    if device_id and device_id not in ("any", "default"):
+        cmd_push.extend(["-s", device_id])
+    cmd_push.extend(["push", local_file_path, device_file_path])
+    
+    result = subprocess.run(cmd_push, capture_output=True, text=True, timeout=30)
+    
+    if result.returncode != 0:
+        raise Exception(f"ADB push failed: {result.stderr}")
+    
+    return device_file_path
 
 def main():
     config = AppConfig()
@@ -247,6 +410,9 @@ def main():
         proc.register_handler("REPLY_LINE", lambda p: line_service.send_message(
             frida_device_id, p.get("group_name", ""), p.get("message", ""), chat_id=p.get("chat_id")
         ))
+        proc.register_handler("REPLY_LINE_IMAGE", lambda p: line_service.send_image(
+            frida_device_id, p.get("group_name", ""), p.get("file_path", ""), chat_id=p.get("chat_id")
+        ))
         threading.Thread(
             target=run_line_monitor,
             args=(frida_device_id, incoming_queue, line_stop),
@@ -259,6 +425,9 @@ def main():
     if "com.facebook.orca" in package_list and messenger_use_db_poll:
         proc.register_handler("REPLY_MESSENGER", lambda p: messenger_service.send_message(
             frida_device_id, p.get("group_name", ""), p.get("message", "")
+        ))
+        proc.register_handler("REPLY_MESSENGER_IMAGE", lambda p: messenger_service.send_image(
+            frida_device_id, p.get("group_name", ""), p.get("file_path", "")
         ))
         mon_thread = threading.Thread(
             target=run_messenger_monitor,
@@ -274,6 +443,9 @@ def main():
         proc.register_handler("REPLY_TELEGRAM", lambda p: telegram_service.send_message(
             p.get("entity", ""), p.get("message", "")
         ))
+        proc.register_handler("REPLY_TELEGRAM_IMAGE", lambda p: telegram_service.send_image(
+            p.get("entity", ""), p.get("file_path", "")
+        ))
         threading.Thread(
             target=run_telegram_monitor,
             args=(frida_device_id, incoming_queue, telegram_stop),
@@ -281,6 +453,15 @@ def main():
             name="TelegramMonitor",
         ).start()
         logger.info("[*] Telegram MTProto Monitor started")
+
+    # WhatsApp: Frida only (image replies via UI automation)
+    if "com.whatsapp" in package_list:
+        proc.register_handler("REPLY_WHATSAPP_IMAGE", lambda p: whatsapp_service.send_image(
+            frida_device_id,
+            p.get("group_name", "") if p.get("is_group", False) else p.get("phone", ""),
+            p.get("file_path", ""),
+            device_file_path=p.get("device_file_path", "")
+        ))
 
     # Create group: runs in background thread per device_id (callback_server), not via processor queue
 

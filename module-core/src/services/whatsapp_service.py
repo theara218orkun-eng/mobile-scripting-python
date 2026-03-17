@@ -351,7 +351,7 @@ class WhatsAppService(IMService):
                 time.sleep(0.5)
                 entry_field.set_text(message)
                 time.sleep(0.5)
-                
+
                 # Retry finding send button (sometimes keyboard hides it)
                 for _ in range(3):
                     send_btn = d(resourceId=f"{self.package_name}:id/send")
@@ -361,9 +361,9 @@ class WhatsAppService(IMService):
                         return True
                     time.sleep(1)
                     # Attempt to hide keyboard if blocking
-                    d.press("back") 
+                    d.press("back")
                     time.sleep(0.5)
-                
+
                 logger.warning(f"Send button not found after retries. Message: {message[:10]}...")
                 return False
             else:
@@ -371,6 +371,128 @@ class WhatsAppService(IMService):
                 return False
         except Exception as e:
             logger.error(f"Error in _send_text: {e}")
+            return False
+
+    def send_image(self, device_ip: str, group_name: str, image_path: str, d=None, device_file_path: str = None):
+        """
+        Sends an image to a WhatsApp group (or user) via UI automation.
+        
+        Args:
+            device_ip: Device identifier
+            group_name: Chat/group name or phone number
+            image_path: Path to image file on server
+            d: Optional uiautomator2 device instance
+            device_file_path: Optional path to image on device (if pushed via ADB)
+        """
+        if d is None:
+            d = self.connect_device(device_ip)
+        
+        # Use device_file_path if available (pushed via ADB), otherwise use image_path
+        actual_path = device_file_path if device_file_path else image_path
+        logger.info(f"[{device_ip}] [WhatsAppService] Sending image to '{group_name}': {actual_path}")
+        
+        try:
+            d.app_start(self.package_name, stop=True)
+            time.sleep(5)  # Wait for cold start
+            
+            self._search_chat(d, group_name)
+            time.sleep(1)
+            
+            if self._send_image(d, actual_path):
+                logger.info(f"[{device_ip}] [WhatsAppService] Image sent successfully to '{group_name}'")
+            else:
+                logger.error(f"[{device_ip}] Failed to send image to '{group_name}'")
+                
+        except Exception as e:
+            logger.error(f"[{device_ip}] Error in send_image: {e}")
+        finally:
+            d.app_start("jp.naver.line.android", stop=False)  # Switch to LINE after send
+    
+    def _send_image(self, d, image_path: str) -> bool:
+        """Helper to attach and send an image in an open WhatsApp chat."""
+        try:
+            # 1. Click attachment button (paperclip icon)
+            attach_btn = d(resourceId="com.whatsapp:id/attach_button")
+            if not attach_btn.exists:
+                attach_btn = d(description="Attach")
+            if not attach_btn.exists:
+                # Fallback: try content description variations
+                attach_btn = d(descriptionContains="Attach")
+            
+            if not attach_btn.wait(timeout=5):
+                logger.warning("Attachment button not found in WhatsApp")
+                return False
+            
+            attach_btn.click()
+            time.sleep(1)
+            
+            # 2. Look for Gallery/Photo option
+            gallery_opts = [
+                {"text": "Gallery"},
+                {"text": "Photos"},
+                {"text": "Photo"},
+                {"text": "Image"},
+                {"description": "Gallery"},
+                {"description": "Photos"},
+            ]
+            
+            gallery_btn = None
+            for opt in gallery_opts:
+                if d(**opt).exists:
+                    gallery_btn = d(**opt)
+                    break
+            
+            if gallery_btn:
+                gallery_btn.click()
+            else:
+                # Try resource ID
+                gallery_btn = d(resourceId="com.whatsapp:id/gallery_button")
+                if gallery_btn.exists:
+                    gallery_btn.click()
+                else:
+                    logger.warning("Gallery option not found")
+                    d.press("back")
+                    return False
+            
+            time.sleep(2)
+            
+            # 3. Select first image (most recent)
+            first_image = d(className="android.widget.ImageView")
+            if first_image.exists:
+                first_image.click()
+            else:
+                # Try alternative selectors
+                first_image = d(resourceId="com.whatsapp:id/image_view")
+                if first_image.exists:
+                    first_image.click()
+                else:
+                    logger.warning("No image thumbnails found")
+                    d.press("back")
+                    d.press("back")
+                    return False
+            
+            time.sleep(1)
+            
+            # 4. Confirm selection (caption screen may appear)
+            # Look for send button
+            send_btn = d(resourceId="com.whatsapp:id/send")
+            if send_btn.exists:
+                send_btn.click()
+                time.sleep(1)
+            else:
+                # Try description
+                send_btn = d(description="Send")
+                if send_btn.exists:
+                    send_btn.click()
+                    time.sleep(1)
+                else:
+                    # Some versions auto-send after image selection
+                    time.sleep(1)
+            
+            return True
+            
+        except Exception as e:
+            logger.error(f"Error in _send_image: {e}")
             return False
 
 whatsapp_service = WhatsAppService()

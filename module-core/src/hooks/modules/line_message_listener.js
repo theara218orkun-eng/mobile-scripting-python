@@ -7,7 +7,11 @@ export function init(db, table, initialValues) {
 
 		let type = initialValues.getAsInteger("type");
 
-		if (type && type.intValue() == 1) {
+		// type: 1 = text, 2 = image, 3 = video, 4 = audio, 6 = file/location
+		let isImage = (type !== null && type.intValue() === 2);
+		let isText = (type !== null && type.intValue() === 1);
+
+		if (isText || isImage) {
 			let content = initialValues.getAsString("content");
 			let createdTime = initialValues.getAsLong("created_time");
 			let fromMid = initialValues.getAsString("from_mid");
@@ -17,14 +21,20 @@ export function init(db, table, initialValues) {
 			let direction = (fromMid && fromMid !== "0" && fromMid !== "") ? 'INCOMING' : 'OUTGOING';
 
 			// Encode content as Base64 (same as WhatsApp listener)
-			let encodedContent = content;
+			let encodedContent = "";
 			if (content) {
 				let javaString = Java.use("java.lang.String").$new(content.toString());
+				encodedContent = Base64.encodeToString(javaString.getBytes("UTF-8"), 2);
+			} else if (isImage) {
+				let placeholder = "[Image]";
+				let javaString = Java.use("java.lang.String").$new(placeholder);
 				encodedContent = Base64.encodeToString(javaString.getBytes("UTF-8"), 2);
 			}
 
 			let result = {
 				type: direction,
+				message_type: isImage ? "image" : "text",
+				has_attachment: isImage,
 				user_info: {
 					uuid: fromMid || "",
 					username: "",

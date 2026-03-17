@@ -44,6 +44,20 @@ class IMService(ABC):
         pass
 
     @abstractmethod
+    def send_image(self, device_ip: str, group_name: str, image_path: str, d=None):
+        """
+        Sends an image to a group or user.
+        Must handle app launch, navigation, and image attachment UI flow.
+        
+        Args:
+            device_ip: Device identifier
+            group_name: Chat/group name or username
+            image_path: Path to image file on server or device
+            d: Optional uiautomator2 device instance
+        """
+        pass
+
+    @abstractmethod
     def create_group(self, device_ip: str, group_name: str, accounts: list[str]):
         """
         Creates a new group with the specified accounts.

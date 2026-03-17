@@ -317,9 +317,12 @@ def _poll_fts_once(
     try:
         name_cache = _build_fts_name_cache(device_id)
         conn = sqlite3.connect(local)
+        # Also fetch message_type if available (for image detection)
         cur = conn.execute(
-            "SELECT c.docid, c.c0formatted_message, r.chat_id FROM fts_message_content c "
+            "SELECT c.docid, c.c0formatted_message, r.chat_id, m.message_type "
+            "FROM fts_message_content c "
             "LEFT JOIN message_chat_relation r ON r.message_id = c.docid "
+            "LEFT JOIN messages m ON m._id = c.docid "
             "ORDER BY c.docid DESC LIMIT 500"
         )
         rows = cur.fetchall()
@@ -327,7 +330,7 @@ def _poll_fts_once(
         emitted = 0
         skip_reason: Dict[str, int] = {}
         for row in rows:
-            docid, content, chat_id = (row[0] or 0), (row[1] or ""), (row[2] or "")
+            docid, content, chat_id, msg_type = (row[0] or 0), (row[1] or ""), (row[2] or ""), (row[3] if len(row) > 3 else None)
             if docid in fts_seen:
                 continue
             new_count += 1
@@ -348,6 +351,14 @@ def _poll_fts_once(
                     continue
             except Exception:
                 pass
+            
+            # Detect image messages
+            is_image = False
+            if msg_type and str(msg_type).lower() in ("image", "photo", "picture", "sticker"):
+                is_image = True
+            elif content and ("[Image]" in content or "[Photo]" in content or "[Picture]" in content):
+                is_image = True
+            
             # Content dedup: skip if we emitted same chat+content recently (device reconnect / FTS rebuild)
             content_hash = hashlib.sha256((content or "").encode()).hexdigest()[:16]
             emit_key = (chat_id or "", content_hash)
@@ -367,9 +378,12 @@ def _poll_fts_once(
                 encoded = base64.b64encode((content or "").encode("utf-8")).decode("ascii")
             except Exception:
                 encoded = content or ""
+            
             payload_obj = {
                 "type": "INCOMING",
                 "is_group": False,
+                "message_type": "image" if is_image else "text",
+                "has_attachment": is_image,
                 "chat": {"uuid": chat_id, "name": display_name, "type": "chat"},
                 "user_info": {"uuid": chat_id, "username": display_name, "phone": ""},
                 "content": encoded,
@@ -430,13 +444,28 @@ def _poll_once(
     try:
         conn = sqlite3.connect(local)
         name_cache = _build_name_cache(device_id, conn)
-        cur = conn.execute(
-            f"SELECT type, content, created_time, from_mid FROM {TABLE} "
-            "WHERE type=1 ORDER BY created_time DESC LIMIT 500"
-        )
+        # Also try to get message_type if column exists (for image detection)
+        try:
+            cur = conn.execute(
+                f"SELECT type, content, created_time, from_mid, message_type FROM {TABLE} "
+                "WHERE type=1 ORDER BY created_time DESC LIMIT 500"
+            )
+            has_message_type = True
+        except sqlite3.OperationalError:
+            # Fallback without message_type column
+            cur = conn.execute(
+                f"SELECT type, content, created_time, from_mid FROM {TABLE} "
+                "WHERE type=1 ORDER BY created_time DESC LIMIT 500"
+            )
+            has_message_type = False
+        
         rows = cur.fetchall()
         for row in rows:
-            msg_type, content, created_time, from_mid = row[0], row[1], row[2], row[3]
+            if has_message_type:
+                msg_type, content, created_time, from_mid, message_type = row[0], row[1], row[2], row[3], row[4]
+            else:
+                msg_type, content, created_time, from_mid, message_type = row[0], row[1], row[2], row[3], None
+            
             key = (created_time or 0, from_mid or "", (content or "")[:100])
             if key in seen:
                 continue
@@ -446,6 +475,14 @@ def _poll_once(
             direction = "INCOMING" if (from_mid and from_mid != "0" and from_mid != "") else "OUTGOING"
             if direction != "INCOMING":
                 continue
+            
+            # Detect image messages
+            is_image = False
+            if message_type and str(message_type).lower() in ("image", "photo", "picture", "sticker"):
+                is_image = True
+            elif content and ("[Image]" in content or "[Photo]" in content or "[Picture]" in content):
+                is_image = True
+            
             # Content dedup: skip if we emitted same chat+content recently
             chat_id_legacy = from_mid or ""
             content_hash = hashlib.sha256((content or "").encode()).hexdigest()[:16]
@@ -472,6 +509,8 @@ def _poll_once(
             payload_obj = {
                 "type": direction,
                 "is_group": False,
+                "message_type": "image" if is_image else "text",
+                "has_attachment": is_image,
                 "chat": {"uuid": from_mid or "", "name": display_name, "type": "chat"},
                 "user_info": {"uuid": from_mid or "", "username": display_name, "phone": ""},
                 "content": encoded,

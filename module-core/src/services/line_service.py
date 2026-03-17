@@ -1,4 +1,5 @@
 import logging
+import os
 import threading
 import time
 from typing import Optional
@@ -161,34 +162,168 @@ class LineService(IMService):
         message_input = d(resourceId=f"{self.package_name}:id/chathistory_message_edit")
         if not message_input.exists:
             message_input = d(className="android.widget.EditText")
-        
+
         if message_input.wait(timeout=5):
             message_input.set_text(text)
             time.sleep(1)
             # Check for send button (icon or text)
             # 1. Try resource ID (icon)
             send_btn = d(resourceId=f"{self.package_name}:id/send_button_icon")
-            
+
             # 2. Try description (accessibility text)
             if not send_btn.exists:
                 send_btn = d(description="Send")
-                
+
             # 3. Try text "Send" (rare in mobile app, but possible)
             if not send_btn.exists:
                 send_btn = d(text="Send")
-            
+
             # If not immediately visible, wait a bit (animating or enabled state)
             if not send_btn.exists:
-                time.sleep(1) 
-                
+                time.sleep(1)
+
             if send_btn.exists:
                 send_btn.click()
                 return True
-            
+
             logger.warning("Send button (icon/text) not found.")
             return False
-            
+
         return False
+
+    def send_image(self, device_ip: str, group_name: str, image_path: str, d=None, chat_id: Optional[str] = None):
+        """
+        Sends an image to a LINE group (or user) via UI automation.
+        image_path: Path to image file (server path or device path if pushed).
+        """
+        if d is None:
+            d = self.connect_device(device_ip)
+        
+        logger.info(f"[{device_ip}] [LineService] Sending image to '{group_name}': {image_path}")
+        
+        try:
+            d.app_start(self.package_name, stop=True)
+            time.sleep(5)  # Wait for cold start
+            
+            if self._navigate_to_chat(d, group_name):
+                time.sleep(1)
+                if self._send_image(d, image_path):
+                    dedup_key = chat_id or group_name
+                    record_sent(device_ip, dedup_key, f"[image:{os.path.basename(image_path)}]")
+                    logger.info(f"[{device_ip}] [LineService] Image sent successfully to '{group_name}'")
+                else:
+                    logger.error(f"[{device_ip}] Failed to send image to '{group_name}'")
+            else:
+                logger.error(f"[{device_ip}] Failed to navigate to chat '{group_name}'")
+                
+        except Exception as e:
+            logger.error(f"[{device_ip}] Error in send_image: {e}")
+        finally:
+            logger.info(f"[{device_ip}] Bringing LINE to foreground...")
+            d.app_start(self.package_name, stop=False)
+    
+    def _send_image(self, d, image_path: str) -> bool:
+        """Helper to attach and send an image in an open chat."""
+        try:
+            # 1. Click attachment button (plus icon or camera icon)
+            # Try various selectors for the attachment button
+            attach_btn = d(resourceId=f"{self.package_name}:id/chathistory_add_able_button")
+            if not attach_btn.exists:
+                attach_btn = d(description="Add")
+            if not attach_btn.exists:
+                attach_btn = d(description="More options")
+            
+            if not attach_btn.wait(timeout=5):
+                logger.warning("Attachment button not found")
+                return False
+            
+            attach_btn.click()
+            time.sleep(1)
+            
+            # 2. Look for Gallery/Photo option in the menu
+            # Options may include: Gallery, Camera, Location, etc.
+            gallery_opts = [
+                {"text": "Gallery"},
+                {"text": "Photos"},
+                {"text": "Photo"},
+                {"text": "Album"},
+                {"description": "Gallery"},
+                {"description": "Photos"},
+            ]
+            
+            gallery_btn = None
+            for opt in gallery_opts:
+                if d(**opt).exists:
+                    gallery_btn = d(**opt)
+                    break
+            
+            if gallery_btn:
+                gallery_btn.click()
+            else:
+                # Fallback: try to find by resource ID
+                gallery_btn = d(resourceId=f"{self.package_name}:id/gallery_button")
+                if gallery_btn.exists:
+                    gallery_btn.click()
+                else:
+                    logger.warning("Gallery option not found in attachment menu")
+                    d.press("back")
+                    return False
+            
+            time.sleep(2)
+            
+            # 3. Select the first image (recent) or navigate to specific image
+            # For auto-echo, we assume the image picker shows recent images
+            # Click the first image thumbnail
+            first_image = d(className="android.widget.ImageView")
+            if first_image.exists:
+                first_image.click()
+            else:
+                # Try alternative selectors for image thumbnails
+                first_image = d(resourceId=f"{self.package_name}:id/image_view")
+                if first_image.exists:
+                    first_image.click()
+                else:
+                    logger.warning("No image thumbnails found")
+                    d.press("back")
+                    d.press("back")
+                    return False
+            
+            time.sleep(1)
+            
+            # 4. Confirm selection (may need to click Done/Send)
+            # Some galleries require confirming selection
+            done_btns = [
+                {"text": "Done"},
+                {"text": "OK"},
+                {"text": "Send"},
+                {"description": "Done"},
+                {"resourceId": f"{self.package_name}:id/send_button"},
+            ]
+            
+            for btn_sel in done_btns:
+                if d(**btn_sel).exists:
+                    d(**btn_sel).click()
+                    time.sleep(1)
+                    break
+            
+            # 5. Final send (if not auto-sent after selection)
+            send_btn = d(resourceId=f"{self.package_name}:id/send_button_icon")
+            if not send_btn.exists:
+                send_btn = d(description="Send")
+            
+            if send_btn.exists:
+                send_btn.click()
+                time.sleep(1)
+            
+            # Navigate back to chat
+            d.press("back")
+            time.sleep(0.5)
+            
+            return True
+            
+        except Exception as e:
+            logger.error(f"Error in _send_image: {e}")
+            return False
 
     def send_messages_to_groups(self, device_ip: str, group_names: list[str], messages: list[str]):
         pass

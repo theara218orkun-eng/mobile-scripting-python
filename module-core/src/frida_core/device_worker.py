@@ -129,6 +129,7 @@ class DeviceWorker(threading.Thread):
         self.is_ready = False
         self.incoming_queue = incoming_queue
         self.pb_client = pb_client
+        self._script_ready = False  # Track script readiness for reconnection
 
         processor_id = device_id_override or self.device.id
         self.processor = get_device_processor(processor_id)
@@ -136,18 +137,313 @@ class DeviceWorker(threading.Thread):
         self.u2_device = None
         self._last_device_gone_log = 0.0
         self._recovered_from_device_gone = False
+        self._attach_retry_count = 0  # Track reconnection attempts
 
         if self.target_package == self.whatsapp_package_name:
             logger.info(f"[{self.device.id}] Initialized worker for WhatsApp")
             self.processor.register_handler("REPLY_WHATSAPP", self._handle_whatsapp_reply_task)
             self.processor.register_handler("REPLY_WHATSAPP_GROUP", self._handle_whatsapp_group_reply_task)
             self.processor.register_handler("REPLY_WHATSAPP_GROUP_BATCH", self._handle_whatsapp_group_reply_batch_task)
+            self.processor.register_handler("DOWNLOAD_IMAGE", self._handle_download_image_task)
+            self.processor.set_worker(self)  # Set worker reference for script status checks
         elif self.target_package == self.line_package_name:
             logger.info(f"[{self.device.id}] Initialized worker for LINE")
             self.processor.register_handler("REPLY_LINE", self._handle_line_reply_task)
+            self.processor.register_handler("DOWNLOAD_IMAGE", self._handle_download_image_task)
+            self.processor.set_worker(self)
         elif self.target_package == self.messenger_package_name:
             logger.info(f"[{self.device.id}] Initialized worker for Messenger")
             self.processor.register_handler("REPLY_MESSENGER", self._handle_messenger_reply_task)
+            self.processor.register_handler("DOWNLOAD_IMAGE", self._handle_download_image_task)
+            self.processor.set_worker(self)
+
+    def _ensure_script_ready(self, max_retries: int = 3) -> bool:
+        """Ensure Frida script is attached and ready with reconnection logic."""
+        if self.script and self._script_ready and self.session and not self.session.is_detached:
+            return True
+        
+        logger.warning(f"[{self.device.id}] Script not ready or detached, attempting reconnection...")
+        
+        for attempt in range(max_retries):
+            try:
+                logger.info(f"[{self.device.id}] Re-attaching Frida script (attempt {attempt + 1}/{max_retries})")
+                
+                # Clean up old session/script
+                if self.script:
+                    try:
+                        self.script.unload()
+                    except Exception:
+                        pass
+                    self.script = None
+                
+                if self.session and not self.session.is_detached:
+                    try:
+                        self.session.detach()
+                    except Exception:
+                        pass
+                    self.session = None
+                
+                self._script_ready = False
+                
+                # Find process and re-attach
+                pid = _find_process(self.device, self.target_package)
+                if not pid:
+                    logger.warning(f"[{self.device.id}] Process not found for re-attach")
+                    time.sleep(2)
+                    continue
+                
+                self.session = self.device.attach(pid)
+                self.script = self.session.create_script(self.bundle, runtime='v8')
+                self.script.on('message', self.on_message)
+                self.script.load()
+                
+                try:
+                    self.script.exports.set_target_package(self.target_package)
+                except Exception as e:
+                    logger.warning(f"[{self.device.id}] set_target_package: {e}")
+                
+                time.sleep(2)  # Wait for script to initialize
+                
+                if self.session and not self.session.is_detached:
+                    self._script_ready = True
+                    self.is_ready = True
+                    logger.info(f"[{self.device.id}] Script re-attached successfully")
+                    self._attach_retry_count = 0
+                    return True
+                    
+            except Exception as e:
+                logger.error(f"[{self.device.id}] Re-attach attempt {attempt + 1} failed: {e}")
+                self._script_ready = False
+                time.sleep(3)
+        
+        self._attach_retry_count += 1
+        logger.error(f"[{self.device.id}] Script not ready after {max_retries} retries")
+        return False
+
+    def _get_processor_client(self) -> Optional[Any]:
+        """Get ProcessorClient instance for sending messages back to processor."""
+        try:
+            from clients.processor_client import ProcessorClient
+            processor_url = os.getenv("PROCESSOR_URL") or os.getenv("processor_url") or ""
+            processor_secret = os.getenv("PROCESSOR_API_SECRET") or os.getenv("processor_api_secret")
+            if processor_url:
+                return ProcessorClient(api_url=processor_url, api_secret=processor_secret)
+        except Exception as e:
+            logger.debug(f"[_get_processor_client] Error: {e}")
+        return None
+
+    def _handle_download_image_task(self, payload: Dict[str, Any]) -> None:
+        try:
+            package = self.target_package
+            logger.info(f"[{self.device.id}] [Task] Downloading image for {package}")
+            logger.info(f"[{self.device.id}] [Task] Payload: phone={payload.get('phone')}, is_group={payload.get('is_group')}, group_name={payload.get('group_name')}")
+
+            downloaded_path = None
+            image_file_path = None
+
+            # 1. Direct file copy approach - WhatsApp already downloads images
+            if package == self.whatsapp_package_name:
+                logger.info(f"[{self.device.id}] Using direct file copy approach")
+                
+                # Try multiple possible paths for WhatsApp images
+                possible_paths = [
+                    "/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images",
+                    "/sdcard/WhatsApp/Media/WhatsApp Images",
+                    "/sdcard/WhatsApp/Media",
+                    "/sdcard/DCIM/WhatsApp",
+                    "/data/user/0/com.whatsapp/files",
+                ]
+                
+                for base_path in possible_paths:
+                    logger.info(f"[{self.device.id}] Checking: {base_path}")
+                    result = subprocess.run(
+                        ["adb", "-s", self.processor.device_id, "shell", "ls", "-t", base_path],
+                        capture_output=True, text=True, timeout=5
+                    )
+                    if result.returncode == 0 and result.stdout.strip():
+                        files = [f for f in result.stdout.strip().split("\n") if f.endswith((".jpg", ".jpeg", ".png", ".webp"))]
+                        if files:
+                            latest_file = files[0]
+                            image_file_path = f"{base_path}/{latest_file}"
+                            downloaded_path = image_file_path
+                            logger.info(f"[{self.device.id}] ✓ Found image: {image_file_path}")
+                            break
+                
+                # If still no image, try to get from WhatsApp database using Frida
+                if not image_file_path:
+                    logger.info(f"[{self.device.id}] No image found in storage, checking Frida message_media table...")
+                    
+                    # Get the file_path from the last message_media entry
+                    result = subprocess.run(
+                        ["adb", "-s", self.processor.device_id, "shell", 
+                         "sqlite3", "/data/user/0/com.whatsapp/databases/msgstore.db",
+                         "SELECT file_path FROM message_media WHERE file_path IS NOT NULL AND file_path != '' ORDER BY message_row_id DESC LIMIT 1"],
+                        capture_output=True, text=True, timeout=5
+                    )
+                    if result.returncode == 0 and result.stdout.strip():
+                        db_file_path = result.stdout.strip()
+                        logger.info(f"[{self.device.id}] Found file_path in DB: {db_file_path}")
+                        
+                        # Try different base paths for the DB file_path
+                        db_base_paths = [
+                            "/data/user/0/com.whatsapp/files",
+                            "/sdcard/Android/media/com.whatsapp",
+                            "/sdcard/WhatsApp",
+                        ]
+                        for base in db_base_paths:
+                            full_path = f"{base}/{db_file_path}"
+                            check_result = subprocess.run(
+                                ["adb", "-s", self.processor.device_id, "shell", "test", "-f", full_path, "&& echo exists"],
+                                capture_output=True, text=True, timeout=3
+                            )
+                            if "exists" in check_result.stdout:
+                                image_file_path = full_path
+                                downloaded_path = image_file_path
+                                logger.info(f"[{self.device.id}] ✓ Found image via DB: {image_file_path}")
+                                break
+                
+                # Last resort: UI approach
+                if not image_file_path:
+                    logger.info(f"[{self.device.id}] No image found, trying UI approach...")
+                    
+                    d = self._connect_u2()
+                    if d:
+                        d.app_start(package, stop=False)
+                        time.sleep(2)
+                        
+                        phone = payload.get("phone")
+                        if phone:
+                            cmd = ["adb", "-s", self.processor.device_id, "shell", "am", "start", "-n", "com.whatsapp/.Main", "-a", "android.intent.action.VIEW", "-d", f"https://api.whatsapp.com/send?phone={phone}"]
+                            subprocess.run(cmd, capture_output=True, timeout=5)
+                            time.sleep(2)
+                            d.press("back")
+                            time.sleep(1)
+                        
+                        images = d(className="android.widget.ImageView")
+                        if images.exists:
+                            for i in range(min(3, images.count)):
+                                idx = images.count - 1 - i
+                                try:
+                                    bounds = images[idx].info.get("bounds", {})
+                                    if bounds:
+                                        w = bounds.get("right", 0) - bounds.get("left", 0)
+                                        h = bounds.get("bottom", 0) - bounds.get("top", 0)
+                                        if w >= 100 and h >= 100:
+                                            images[idx].click()
+                                            time.sleep(2)
+                                            
+                                            if d(description="More options").exists:
+                                                d(description="More options").click()
+                                                time.sleep(1)
+                                                if d(text="Save").exists:
+                                                    d(text="Save").click()
+                                                    time.sleep(3)
+                                                    
+                                                    # Check storage again after save
+                                                    for base_path in ["/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images", "/sdcard/WhatsApp/Media/WhatsApp Images"]:
+                                                        result = subprocess.run(
+                                                            ["adb", "-s", self.processor.device_id, "shell", "ls", "-t", base_path],
+                                                            capture_output=True, text=True, timeout=5
+                                                        )
+                                                        if result.returncode == 0 and result.stdout.strip():
+                                                            files = [f for f in result.stdout.strip().split("\n") if f.endswith((".jpg", ".jpeg", ".png", ".webp"))]
+                                                            if files:
+                                                                image_file_path = f"{base_path}/{files[0]}"
+                                                                downloaded_path = image_file_path
+                                                                logger.info(f"[{self.device.id}] ✓ Saved image: {image_file_path}")
+                                                                break
+                                            break
+                                except Exception as e:
+                                    logger.debug(f"[{self.device.id}] Click failed: {e}")
+                                    continue
+                            
+                            d.press("back")
+
+            elif package == self.line_package_name:
+                group_name = payload.get("group_name")
+                d = self._connect_u2()
+                if d:
+                    from services.line_service import line_service
+                    d.app_start(package, stop=False)
+                    if line_service._navigate_to_chat(d, group_name):
+                        images = d(className="android.widget.ImageView")
+                        if images.exists:
+                            images[-1].click()
+                            time.sleep(2)
+                            save_btn = d(description="Save") or d(text="Save")
+                            if save_btn.exists:
+                                save_btn.click()
+                                logger.info(f"[{self.device.id}] LINE Image saved")
+                                time.sleep(2)
+                                result = subprocess.run(
+                                    ["adb", "-s", self.processor.device_id, "shell", "ls", "-t", "/sdcard/Pictures/LINE/"],
+                                    capture_output=True, text=True, timeout=5
+                                )
+                                if result.returncode == 0 and result.stdout.strip():
+                                    latest_file = result.stdout.strip().split("\n")[0]
+                                    if latest_file.endswith((".jpg", ".jpeg", ".png", ".webp")):
+                                        image_file_path = f"/sdcard/Pictures/LINE/{latest_file}"
+                                        downloaded_path = image_file_path
+                                        logger.info(f"[{self.device.id}] Found saved LINE image: {image_file_path}")
+
+                            time.sleep(1)
+                            d.press("back")
+
+            # 2. If there's a reply message, handle it too
+            reply_msg = payload.get("reply_message")
+            if reply_msg:
+                if package == self.whatsapp_package_name:
+                    phone = payload.get("phone")
+                    if phone:
+                        self._handle_whatsapp_reply_task({"phone": phone, "message": reply_msg})
+                    else:
+                        self._handle_whatsapp_group_reply_task({"group_name": payload.get("group_name"), "message": reply_msg})
+                elif package == self.line_package_name:
+                    self._handle_line_reply_task({"group_name": payload.get("group_name"), "message": reply_msg})
+
+            # 3. Send downloaded image back to processor (with base64 content if found)
+            processor_client = self._get_processor_client()
+            if processor_client:
+                image_data_base64 = None
+                if image_file_path:
+                    # Pull image and encode as base64
+                    try:
+                        logger.info(f"[{self.device.id}] Encoding image to base64: {image_file_path}")
+                        result = subprocess.run(
+                            ["adb", "-s", self.processor.device_id, "shell", "base64", image_file_path],
+                            capture_output=True, text=True, timeout=30
+                        )
+                        if result.returncode == 0:
+                            image_data_base64 = result.stdout.strip()
+                            logger.info(f"[{self.device.id}] Image encoded to base64 ({len(image_data_base64)} chars)")
+                        else:
+                            logger.error(f"[{self.device.id}] base64 command failed: {result.stderr[:200]}")
+                    except Exception as e:
+                        logger.warning(f"[{self.device.id}] Failed to encode image: {e}")
+
+                image_payload = {
+                    "type": "DOWNLOADED_IMAGE",
+                    "platform": "whatsapp" if package == self.whatsapp_package_name else "line" if package == self.line_package_name else "messenger",
+                    "device_id": self.processor.device_id,
+                    "service": os.getenv("service_name"),
+                    "image_path": downloaded_path,
+                    "image_data": image_data_base64,
+                    "chat": payload.get("chat_id", payload.get("group_name", "")),
+                    "user_info": {
+                        "phone": payload.get("phone", ""),
+                        "username": payload.get("group_name", ""),
+                    },
+                }
+                logger.info(f"[{self.device.id}] Sending DOWNLOADED_IMAGE to processor: path={downloaded_path}, has_data={image_data_base64 is not None}")
+                processor_client.send_message(image_payload)
+                logger.info(f"[{self.device.id}] [Auto-download] Sent image to processor: {downloaded_path or 'N/A'}")
+
+        except Exception as e:
+            logger.error(f"[{self.device.id}] Download Image Handler Error: {e}")
+            import traceback
+            logger.error(traceback.format_exc())
+            raise
+
 
     def run(self) -> None:
         worker_node = f"{self.device.id}:{self.target_package}"
@@ -157,6 +453,7 @@ class DeviceWorker(threading.Thread):
             self.session = None
             self.script = None
             self.is_ready = False
+            self._script_ready = False
 
             try:
                 spawned_pid = None  # Set only when we spawn (need to resume)
@@ -212,6 +509,7 @@ class DeviceWorker(threading.Thread):
                         logger.warning(f"[{worker_node}] set_target_package: {e}")
 
                     self.is_ready = True
+                    self._script_ready = True
                     self.processor.start()
 
                 # After successful respawn from device gone: bring LINE to foreground
@@ -225,12 +523,26 @@ class DeviceWorker(threading.Thread):
                     except Exception as ex:
                         logger.warning(f"[{worker_node}] Could not bring LINE to foreground: {ex}")
 
-                # Monitor
+                # Monitor loop with reconnection support
                 while not self.stop_event.is_set():
-                    if self.session.is_detached:
-                        logger.warning(f"[{worker_node}] Session detached, will re-spawn")
+                    # Check for session detachment
+                    if not self.session or self.session.is_detached:
+                        logger.warning(f"[{worker_node}] Session detached, attempting reconnection...")
+
+                        # Try to re-attach using the reconnection logic
+                        if self._ensure_script_ready(max_retries=3):
+                            logger.info(f"[{worker_node}] Reconnection successful, continuing monitoring")
+                            continue
+                        else:
+                            logger.warning(f"[{worker_node}] Reconnection failed, will re-spawn")
+                            break
+
+                    # Periodic health check (every 3 seconds for stability)
+                    if not self._ensure_script_ready(max_retries=1):
+                        logger.warning(f"[{worker_node}] Health check failed, breaking to re-spawn")
                         break
-                    if self.stop_event.wait(1):
+
+                    if self.stop_event.wait(3):  # Changed from 1 to 3 seconds for stability
                         break
 
             except Exception as e:
@@ -291,6 +603,8 @@ class DeviceWorker(threading.Thread):
                 msg_type = payload.get('type')
                 if msg_type == 'INCOMING':
                     self._handle_incoming(payload)
+                elif msg_type == 'DIRECT_IMAGE':
+                    self._handle_direct_image(payload)
                 elif msg_type == 'OUTGOING':
                     self.outgoing_event.set()
         elif message['type'] == 'error':
@@ -298,10 +612,44 @@ class DeviceWorker(threading.Thread):
         else:
             logger.debug(f"[{self.device.id}] [FRIDA] {message.get('payload', message)}")
 
+    def _handle_direct_image(self, payload: Dict[str, Any]) -> None:
+        """Handle direct image detection from message_media hook."""
+        try:
+            file_path = payload.get('file_path', '')
+            message_row_id = payload.get('message_row_id', -1)
+            
+            if not file_path:
+                logger.warning(f"[{self.device.id}] DIRECT_IMAGE without file_path")
+                return
+            
+            logger.info(f"[{self.device.id}] [DIRECT_IMAGE] row_id={message_row_id}, path={file_path}")
+            
+            # Put into incoming queue with file_path for processing
+            self.incoming_queue.put({
+                "device_id": self.device.id,
+                "package": self.target_package,
+                "task": lambda: None,
+                "desc": f"Direct image from {self.target_package}",
+                "payload": {
+                    "type": "INCOMING",
+                    "message_type": "image",
+                    "has_attachment": True,
+                    "media_url": file_path,  # Use file_path as media_url
+                    "media_file_path": file_path,
+                    "content": "",  # No text content
+                    "chat": {"uuid": "", "name": "", "type": "chat"},
+                    "user_info": {"uuid": "", "username": "", "phone": ""},
+                    "time": "",
+                },
+            })
+        except Exception as e:
+            logger.error(f"[{self.device.id}] [DirectImage Error] {e}")
+
     def _handle_incoming(self, payload: Dict[str, Any]) -> None:
         try:
             content = payload.get('content')
-            if content:
+            has_attachment = payload.get('has_attachment', False)
+            if content or has_attachment:
                 self.incoming_queue.put({
                     "device_id": self.device.id,
                     "package": self.target_package,
